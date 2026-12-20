@@ -13,7 +13,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Toolchain
         run: |
@@ -77,8 +77,17 @@ jobs:
           chmod +x dist/FanPilot/*.sh dist/FanPilot/fanpilotd
           ditto -c -k --keepParent dist/FanPilot dist/FanPilot.zip
           ls -la dist/FanPilot
+          esc() { python3 -c 'import sys;s=sys.stdin.read()[:60000];print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")'; }
+          { swift --version 2>&1 | head -1
+            lipo -info dist/FanPilot/fanpilotd dist/FanPilot/FanPilot.app/Contents/MacOS/FanPilot
+            codesign -dv dist/FanPilot/FanPilot.app 2>&1 | grep -E "Identifier|Signature"
+            ls -l dist/FanPilot.zip | awk '{print "FanPilot.zip:", $5, "bytes"}'
+            (cd dist && unzip -l FanPilot.zip | grep -vE "FanPilot.app/Contents/" )
+          } > info.txt
+          cat info.txt
+          echo "::notice title=Build info::$(esc < info.txt)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: FanPilot-macOS
           path: dist/FanPilot.zip
