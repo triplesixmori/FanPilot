@@ -1,0 +1,85 @@
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      # Отладочная сборка под текущую архитектуру — самые понятные сообщения об ошибках.
+      - name: Compile
+        run: |
+          set -o pipefail
+          swift build 2>&1 | tee build.log
+
+      - name: Build app (release, universal)
+        run: |
+          set -o pipefail
+          UNIVERSAL=1 bash scripts/build-app.sh 2>&1 | tee -a build.log
+          lipo -info build/fanpilotd build/FanPilot.app/Contents/MacOS/FanPilot
+
+      # Ошибки компиляции — в аннотации проверки, чтобы их было видно без логов.
+      - name: Report compiler errors
+        if: failure()
+        run: |
+          esc() { python3 -c 'import sys;s=sys.stdin.read()[:60000];print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")'; }
+          touch build.log
+          grep -E ": (fatal )?error: " build.log | sort -u | head -9 | while IFS= read -r line; do
+            path=${line%%:*}; rest=${line#*:}; ln=${rest%%:*}
+            echo "::error file=${path#"$GITHUB_WORKSPACE"/},line=${ln}::$(printf '%s' "${line#*error: }" | esc)"
+          done
+          { grep -E -B3 -A8 ": (fatal )?error: " build.log || tail -150 build.log; } > errors.txt
+          echo "::error title=Build log::$(esc < errors.txt)"
+
+      # Проверка запуска: чтение SMC и старт приложения (на виртуальной машине вентиляторов нет).
+      - name: Smoke test
+        run: |
+          esc() { python3 -c 'import sys;s=sys.stdin.read()[:60000];print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")'; }
+          set +e
+          { echo "== uname: $(uname -m), macOS $(sw_vers -productVersion)"
+            echo "== fanpilotd list"
+            ./build/fanpilotd list 2>&1 | head -60; echo "exit=${PIPESTATUS[0]}"
+            echo "== fanpilotd без root (ожидается отказ)"
+            ./build/fanpilotd 2>&1; echo "exit=$?"
+          } > smoke.txt
+          ./build/FanPilot.app/Contents/MacOS/FanPilot > app.txt 2>&1 &
+          PID=$!
+          sleep 10
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "== app: работает через 10 с" >> smoke.txt
+            kill "$PID"
+          else
+            wait "$PID"; echo "== app: завершилось с кодом $?" >> smoke.txt
+            cat app.txt >> smoke.txt
+          fi
+          cat smoke.txt
+          echo "::notice title=Smoke test::$(esc < smoke.txt)"
+
+      - name: Package
+        run: |
+          mkdir -p dist/FanPilot
+          ditto build/FanPilot.app dist/FanPilot/FanPilot.app
+          cp build/fanpilotd Resources/com.fanpilot.daemon.plist scripts/package/* dist/FanPilot/
+          chmod +x dist/FanPilot/*.sh dist/FanPilot/fanpilotd
+          ditto -c -k --keepParent dist/FanPilot dist/FanPilot.zip
+          ls -la dist/FanPilot
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FanPilot-macOS
+          path: dist/FanPilot.zip
+          retention-days: 30
