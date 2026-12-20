@@ -18,6 +18,12 @@ cp "$BIN/FanPilot" "$APP/Contents/MacOS/FanPilot"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp "$BIN/fanpilotd" build/fanpilotd
 
+# VERSION=0.2.0 BUILD_NUMBER=7 — записать номер версии в Info.plist (так делает сборка выпуска).
+if [[ -n "${VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER:-1}" "$APP/Contents/Info.plist"
+fi
+
 # Подпись ad-hoc: достаточно для запуска на своём Mac.
 codesign --force --sign - "$APP"
 codesign --force --sign - build/fanpilotd

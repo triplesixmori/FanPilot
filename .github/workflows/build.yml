@@ -3,6 +3,8 @@ name: Build macOS app
 on:
   push:
     branches: [main]
+    # Тег vX.Y.Z — собрать и опубликовать выпуск на странице Releases.
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -29,6 +31,8 @@ jobs:
       - name: Build app (release, universal)
         run: |
           set -o pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
           UNIVERSAL=1 bash scripts/build-app.sh 2>&1 | tee -a build.log
           lipo -info build/fanpilotd build/FanPilot.app/Contents/MacOS/FanPilot
 
@@ -76,11 +80,14 @@ jobs:
           cp build/fanpilotd Resources/com.fanpilot.daemon.plist scripts/package/* dist/FanPilot/
           chmod +x dist/FanPilot/*.sh dist/FanPilot/fanpilotd
           ditto -c -k --keepParent dist/FanPilot dist/FanPilot.zip
+          (cd dist && shasum -a 256 FanPilot.zip > FanPilot.zip.sha256)
           ls -la dist/FanPilot
           esc() { python3 -c 'import sys;s=sys.stdin.read()[:60000];print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"),end="")'; }
           { swift --version 2>&1 | head -1
             lipo -info dist/FanPilot/fanpilotd dist/FanPilot/FanPilot.app/Contents/MacOS/FanPilot
             codesign -dv dist/FanPilot/FanPilot.app 2>&1 | grep -E "Identifier|Signature"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" dist/FanPilot/FanPilot.app/Contents/Info.plist | paste -sd " " - | sed "s/^/version: /"
+            cat dist/FanPilot.zip.sha256
             ls -l dist/FanPilot.zip | awk '{print "FanPilot.zip:", $5, "bytes"}'
             (cd dist && unzip -l FanPilot.zip | grep -vE "FanPilot.app/Contents/" )
           } > info.txt
@@ -90,5 +97,35 @@ jobs:
       - uses: actions/upload-artifact@v5
         with:
           name: FanPilot-macOS
-          path: dist/FanPilot.zip
+          path: |
+            dist/FanPilot.zip
+            dist/FanPilot.zip.sha256
           retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: FanPilot-macOS
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/FanPilot.zip dist/FanPilot.zip.sha256 --clobber
+          else
+            gh release create "$TAG" dist/FanPilot.zip dist/FanPilot.zip.sha256 \
+              --verify-tag --title "FanPilot $TAG" --notes-file .github/release-notes.md
+          fi
+          echo "::notice title=Release::$(gh release view "$TAG" --json url,assets --jq '.url + " " + ([.assets[].name] | join(", "))')"
