@@ -93,12 +93,16 @@ tail -20 /var/log/fanpilotd.log
 
 ## Выпуск новой версии
 
+На сайте: **Actions** → **Build macOS app** → **Run workflow**, в поле номера выпуска укажите версию, например `0.2.0`, и нажмите **Run workflow**.
+
+Или из терминала:
+
 ```bash
 git tag v0.2.0
 git push origin v0.2.0
 ```
 
-GitHub Actions соберёт универсальное приложение, впишет номер версии в Info.plist и опубликует выпуск с `FanPilot.zip` и контрольной суммой. Текст выпуска берётся из `.github/release-notes.md`.
+GitHub Actions соберёт универсальное приложение, впишет номер версии в Info.plist, создаст тег и опубликует выпуск с `FanPilot.zip` и контрольной суммой. Текст выпуска берётся из `.github/release-notes.md`.
 
 ## Лицензия
 

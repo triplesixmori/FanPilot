@@ -5,7 +5,13 @@ on:
     branches: [main]
     # Тег vX.Y.Z — собрать и опубликовать выпуск на странице Releases.
     tags: ['v*']
+  # Кнопка Run workflow во вкладке Actions: с номером версии — собрать и опубликовать выпуск.
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Номер выпуска, например 0.1.0 (пусто — только сборка)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -29,9 +35,16 @@ jobs:
           swift build 2>&1 | tee build.log
 
       - name: Build app (release, universal)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -o pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then export VERSION="${GITHUB_REF_NAME#v}"; fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            export VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION:-}" ]]; then
+            [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Номер версии должен быть вида 1.2.3"; exit 1; }
+            export VERSION="$INPUT_VERSION"
+          fi
           export BUILD_NUMBER="$GITHUB_RUN_NUMBER"
           UNIVERSAL=1 bash scripts/build-app.sh 2>&1 | tee -a build.log
           lipo -info build/fanpilotd build/FanPilot.app/Contents/MacOS/FanPilot
@@ -103,7 +116,7 @@ jobs:
           retention-days: 30
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.version != '')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -119,13 +132,25 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           ls -la dist
-          TAG="$GITHUB_REF_NAME"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/FanPilot.zip dist/FanPilot.zip.sha256 --clobber
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
           else
+            [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Номер версии должен быть вида 1.2.3"; exit 1; }
+            TAG="v$INPUT_VERSION"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Выпуск уже есть (например, создан вручную на сайте): обновляем файлы,
+            # а пустое описание заменяем стандартным.
+            gh release upload "$TAG" dist/FanPilot.zip dist/FanPilot.zip.sha256 --clobber
+            if [[ -z "$(gh release view "$TAG" --json body --jq .body)" ]]; then
+              gh release edit "$TAG" --notes-file .github/release-notes.md
+            fi
+          else
+            # Тег создаётся на собранном коммите, если его ещё нет.
             gh release create "$TAG" dist/FanPilot.zip dist/FanPilot.zip.sha256 \
-              --verify-tag --title "FanPilot $TAG" --notes-file .github/release-notes.md
+              --target "$GITHUB_SHA" --title "FanPilot $TAG" --notes-file .github/release-notes.md
           fi
           echo "::notice title=Release::$(gh release view "$TAG" --json url,assets --jq '.url + " " + ([.assets[].name] | join(", "))')"
