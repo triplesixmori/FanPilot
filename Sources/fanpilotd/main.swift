@@ -1,4 +1,5 @@
 // fanpilotd — служба управления вентиляторами (запускается launchd от root).
+// Она же по запросу приложения сбрасывает файловый кэш: утилите purge нужен root.
 //
 //   fanpilotd          режим службы
 //   fanpilotd list     показать вентиляторы и датчики (root не нужен)
@@ -48,8 +49,10 @@ func printKeys(_ smc: SMC) {
 final class Daemon {
     let controller: FanController
     let queue = DispatchQueue(label: "fanpilotd")
+    let purgeQueue = DispatchQueue(label: "fanpilotd.purge")
     var config = FanConfig()
     var overheated = false
+    var purging = false
     var timer: DispatchSourceTimer?
     var signalSources: [DispatchSourceSignal] = []
 
@@ -75,6 +78,8 @@ final class Daemon {
             src.resume()
             signalSources.append(src)
         }
+        // Приложение может закрыться, не дождавшись ответа: запись в такой сокет не должна убивать службу.
+        signal(SIGPIPE, SIG_IGN)
 
         do { try startSocket() } catch {
             log("не удалось открыть сокет: \(error)")
@@ -189,6 +194,26 @@ final class Daemon {
         }
     }
 
+    // MARK: Очистка памяти
+
+    func purgeMemory() -> HelperResponse {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/purge")
+        let done = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in done.signal() }
+        do { try task.run() } catch {
+            return HelperResponse(ok: false, error: "Не удалось запустить purge: \(error.localizedDescription)")
+        }
+        guard done.wait(timeout: .now() + .seconds(Helper.purgeTimeout)) == .success else {
+            kill(task.processIdentifier, SIGKILL)
+            return HelperResponse(ok: false, error: "Очистка не завершилась за \(Helper.purgeTimeout) с")
+        }
+        guard task.terminationStatus == 0 else {
+            return HelperResponse(ok: false, error: "purge завершилась с кодом \(task.terminationStatus)")
+        }
+        return HelperResponse(ok: true)
+    }
+
     // MARK: Сокет
 
     func startSocket() throws {
@@ -218,15 +243,36 @@ final class Daemon {
     }
 
     func handle(_ client: Int32) {
-        defer { close(client) }
         UnixSocket.setTimeout(client, seconds: 3)
-        let response: HelperResponse
-        if let line = try? UnixSocket.readLine(client),
-           let req = try? JSONDecoder().decode(HelperRequest.self, from: line) {
-            response = queue.sync { process(req) }
-        } else {
-            response = HelperResponse(ok: false, error: "Неверный запрос")
+        guard let line = try? UnixSocket.readLine(client),
+              let req = try? JSONDecoder().decode(HelperRequest.self, from: line) else {
+            reply(client, HelperResponse(ok: false, error: "Неверный запрос"))
+            return
         }
+        guard req.cmd == "purge" else {
+            reply(client, queue.sync { process(req) })
+            return
+        }
+        // Очистка длится секунды. Здесь она задержала бы остальные запросы, а в queue —
+        // управление вентиляторами и защиту от перегрева, поэтому у неё своя очередь.
+        let busy = queue.sync { () -> Bool in
+            defer { purging = true }
+            return purging
+        }
+        guard !busy else {
+            reply(client, HelperResponse(ok: false, error: "Очистка уже идёт"))
+            return
+        }
+        purgeQueue.async { [self] in
+            let response = purgeMemory()
+            log(response.ok ? "память: файловый кэш очищен" : "память: \(response.error ?? "ошибка")")
+            queue.sync { purging = false }
+            reply(client, response)
+        }
+    }
+
+    func reply(_ client: Int32, _ response: HelperResponse) {
+        defer { close(client) }
         if let data = try? JSONEncoder().encode(response) {
             try? UnixSocket.writeLine(client, data)
         }
