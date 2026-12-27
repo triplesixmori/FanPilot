@@ -6,7 +6,22 @@ struct ContentView: View {
     @AppStorage("resetOnQuit") private var resetOnQuit = true
     @State private var showAllSensors = false
 
+    /// Окно не выше экрана: с раскрытыми списками содержимое длиннее, и кнопки внизу было бы не достать.
+    private var maxHeight: CGFloat { (NSScreen.main?.visibleFrame.height ?? 800) - 16 }
+
     var body: some View {
+        ScrollView { content }
+            .frame(width: 360)
+            .frame(maxHeight: maxHeight)
+            // Без fixedSize ScrollView в окне строки меню схлопывается.
+            .fixedSize(horizontal: false, vertical: true)
+            .onDisappear {
+                model.showApps = false
+                model.memoryNote = nil
+            }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
@@ -27,10 +42,13 @@ struct ContentView: View {
 
             sensorsSection
             Divider()
+            if let memory = model.memory {
+                memorySection(memory)
+                Divider()
+            }
             footer
         }
         .padding(16)
-        .frame(width: 360)
     }
 
     private var header: some View {
@@ -71,6 +89,57 @@ struct ContentView: View {
                     }
                 }
                 .frame(maxHeight: 220)
+            }
+        }
+    }
+
+    private func memorySection(_ m: MemoryInfo) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Оперативная память").font(.headline)
+                Spacer()
+                Text("\(formatBytes(m.used)) из \(m.total >> 30) ГБ")
+                    .monospacedDigit()
+                    .foregroundStyle(m.isLow ? Color.orange : Color.primary)
+            }
+            ProgressView(value: min(Double(m.used) / Double(m.total), 1))
+            Text("кэш \(formatBytes(m.cached)) · подкачка \(formatBytes(m.swapUsed))\(m.isLow ? " · памяти не хватает" : "")")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Button("Очистить ОЗУ") { model.cleanMemory() }
+                    .disabled(!model.helperRunning || model.cleaningMemory)
+                if model.cleaningMemory {
+                    ProgressView().controlSize(.small)
+                }
+                if let note = model.memoryNote {
+                    Text(note.text)
+                        .font(.caption)
+                        .foregroundStyle(note.isError ? Color.red : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            DisclosureGroup("Что занимает память", isExpanded: $model.showApps) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Очистка сбрасывает только кэш. Память программ освободится, если их закрыть.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(model.topApps) { app in
+                        HStack(spacing: 6) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+                                .resizable()
+                                .frame(width: 16, height: 16)
+                            Text(app.name).lineLimit(1)
+                            Spacer()
+                            Text(formatBytes(app.bytes)).monospacedDigit()
+                            Button("Закрыть") { model.quitApp(app) }.controlSize(.small)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
             }
         }
     }

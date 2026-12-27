@@ -41,7 +41,7 @@ public struct FanConfig: Codable, Equatable {
 
 /// Протокол между приложением и службой: одна строка JSON в каждую сторону.
 public struct HelperRequest: Codable {
-    /// ping | get | apply | reset
+    /// ping | get | apply | reset | purge
     public var cmd: String
     public var config: FanConfig?
 
@@ -69,4 +69,6 @@ public enum Helper {
     public static let configPath = "/Library/Application Support/FanPilot/config.json"
     /// Группа admin: только администраторы Mac могут управлять вентиляторами.
     public static let socketGroup: gid_t = 80
+    /// Сколько секунд служба ждёт завершения очистки памяти.
+    public static let purgeTimeout = 60
 }

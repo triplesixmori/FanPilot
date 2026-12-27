@@ -9,6 +9,12 @@ struct GroupTemperature: Identifiable {
     let celsius: Double
 }
 
+/// Итог последнего действия с памятью.
+struct MemoryNote: Equatable {
+    let text: String
+    let isError: Bool
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var fans: [FanInfo] = []
@@ -18,11 +24,20 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
     @Published var loaded = false
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published var memory = MemoryInfo.read()
+    @Published var cleaningMemory = false
+    @Published var memoryNote: MemoryNote?
+    @Published var topApps: [AppMemory] = []
+    /// Список программ раскрыт. Пока он скрыт, процессы не опрашиваем.
+    @Published var showApps = false {
+        didSet { if showApps { refreshApps() } }
+    }
 
     let smcAvailable: Bool
     private let controller: FanController?
     private let readQueue = DispatchQueue(label: "fanpilot.read")
     private let helperQueue = DispatchQueue(label: "fanpilot.helper")
+    private let purgeQueue = DispatchQueue(label: "fanpilot.purge")
     private var timer: Timer?
 
     init() {
@@ -66,6 +81,8 @@ final class AppModel: ObservableObject {
     // MARK: Опрос
 
     func refresh() {
+        memory = MemoryInfo.read()
+        if showApps { refreshApps() }
         guard let controller else { return }
         readQueue.async { [weak self] in
             let fans = controller.fans()
@@ -119,6 +136,72 @@ final class AppModel: ObservableObject {
                 then?()
             }
         }
+    }
+
+    // MARK: Память
+
+    /// Сбросить файловый кэш. Своя очередь: пока идёт очистка, вентиляторы должны слушаться.
+    func cleanMemory() {
+        guard !cleaningMemory else { return }
+        cleaningMemory = true
+        memoryNote = nil
+        let before = MemoryInfo.read()?.cached ?? 0
+        purgeQueue.async { [weak self] in
+            var failure: String?
+            var connected = true
+            do {
+                let r = try UnixSocket.request(HelperRequest(cmd: "purge"), timeout: Helper.purgeTimeout + 10)
+                if !r.ok { failure = r.error ?? "Не удалось очистить память" }
+            } catch {
+                failure = "\(error)"
+                if case SocketError.connect = error { connected = false }
+            }
+            // Служба прошлой версии не знает команды purge.
+            if failure?.hasPrefix("Неизвестная команда") == true {
+                failure = "Служба старой версии не умеет очищать память. Переустановите FanPilot."
+            }
+            let after = MemoryInfo.read()
+            Task { @MainActor [failure, connected] in
+                guard let self else { return }
+                self.cleaningMemory = false
+                self.memory = after
+                if !connected { self.helperRunning = false }
+                if let failure {
+                    self.memoryNote = MemoryNote(text: failure, isError: true)
+                } else {
+                    let now = after?.cached ?? before
+                    let freed = before > now ? before - now : 0
+                    self.memoryNote = MemoryNote(
+                        text: freed < 50 << 20 ? "Кэш почти не изменился" : "Освобождено \(formatBytes(freed)) кэша",
+                        isError: false)
+                }
+            }
+        }
+    }
+
+    /// Программы из Dock, которые занимают больше всего памяти.
+    private func refreshApps() {
+        let running = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != "com.apple.finder" }
+            .map { (pid: $0.processIdentifier, name: $0.localizedName ?? "") }
+        readQueue.async { [weak self] in
+            let bytes = ProcessMemory.byApp()
+            // Две копии одной программы — одна строка: память у них посчитана вместе.
+            let apps = Dictionary(grouping: running) { ProcessMemory.appPath($0.pid) ?? "" }
+                .compactMap { path, copies -> AppMemory? in
+                    guard let total = bytes[path] else { return nil }
+                    return AppMemory(path: path, name: copies[0].name, pids: copies.map(\.pid), bytes: total)
+                }
+                .sorted { $0.bytes > $1.bytes }
+                .prefix(6)
+            Task { @MainActor in self?.topApps = Array(apps) }
+        }
+    }
+
+    /// Обычное завершение, как по ⌘Q: программа сама предложит сохранить документы.
+    func quitApp(_ app: AppMemory) {
+        let sent = app.pids.compactMap { NSRunningApplication(processIdentifier: $0) }.map { $0.terminate() }
+        memoryNote = sent.contains(false) ? MemoryNote(text: "Не удалось закрыть \(app.name)", isError: true) : nil
     }
 
     // MARK: Прочее
